@@ -1864,6 +1864,39 @@ class TestFuturesTranslation(unittest.TestCase):
         self.assertIn("target 20.00 pts above", text)
 
 
+class TestPaperStats(unittest.TestCase):
+    def _log(self, d, rows):
+        path = os.path.join(d, "paper_trades.csv")
+        pd.DataFrame([{"signal_time_ct": "2026-11-10 09:27:00-06:00", "exit_time_ct": f"2026-11-{10 + i % 15:02d} 09:50:00-06:00",
+                       "symbol": sym, "direction": "BEARISH", "qty": 100, "entry": 1, "stop": 1, "target": 1,
+                       "exit": 1, "reason": "TARGET", "net_pnl_est": pnl, "r_multiple": r}
+                      for i, (sym, pnl, r) in enumerate(rows)]).to_csv(path, index=False)
+        return path
+
+    def test_summary_numbers(self):
+        from fbt.stats import load_trades, summarize
+        with tempfile.TemporaryDirectory() as d:
+            s = summarize(load_trades(self._log(d, [("DIA", 470, 2.0), ("QQQ", -250, -1.0), ("SPY", 230, 1.0)])))
+        self.assertEqual((s["trades"], s["wins"], s["losses"]), (3, 2, 1))
+        self.assertAlmostEqual(s["net_pnl"], 450)
+        self.assertAlmostEqual(s["total_r"], 2.0)
+        self.assertAlmostEqual(s["profit_factor"], 700 / 250)
+        self.assertAlmostEqual(s["max_drawdown"], -250)
+
+    def test_verdict_is_cautious(self):
+        from fbt.stats import load_trades, report
+        with tempfile.TemporaryDirectory() as d:
+            few = report(load_trades(self._log(d, [("DIA", 470, 2.0)] * 5)))
+            self.assertIn("TOO FEW TRADES", few)
+            mixed = report(load_trades(self._log(d, [("DIA", 250, 1.0), ("DIA", -250, -1.0)] * 20)))
+            self.assertIn("NOT DISTINGUISHABLE FROM ZERO", mixed)
+
+    def test_missing_log_is_a_clear_error(self):
+        from fbt.stats import main
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(main(["--file", os.path.join(d, "nope.csv")]), 2)
+
+
 class TestPaperTrader(unittest.TestCase):
     KEYS = {"APCA_API_KEY_ID": "test-id-not-real", "APCA_API_SECRET_KEY": "test-secret-not-real"}
 

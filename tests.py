@@ -6,8 +6,10 @@ risk manager, execution/costs, statistics and lookahead protection.
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import gzip
+import io
 import os
 import sys
 import tempfile
@@ -1890,6 +1892,57 @@ class TestPaperStats(unittest.TestCase):
             self.assertIn("TOO FEW TRADES", few)
             mixed = report(load_trades(self._log(d, [("DIA", 250, 1.0), ("DIA", -250, -1.0)] * 20)))
             self.assertIn("NOT DISTINGUISHABLE FROM ZERO", mixed)
+
+    def test_trades_rebuilt_from_alpaca_fills(self):
+        from fbt.stats import main, load_alpaca_trades
+        from fbt.trader import PAPER_URL
+        fills = [  # scanner short DIA: 100 @ 521.00, covered at target 519.00 (stop 522.00) -> +2R
+            {"id": "a1", "type": "fill", "symbol": "DIA", "side": "sell_short", "qty": "100", "price": "521.00",
+             "transaction_time": "2026-11-10T15:28:05Z", "order_id": "p1"},
+            {"id": "a2", "type": "fill", "symbol": "DIA", "side": "buy", "qty": "100", "price": "519.00",
+             "transaction_time": "2026-11-10T15:50:01Z", "order_id": "p1-tp"},
+            # scanner long SPY: 2 partial fills, flattened at 14:50 by a close order -> -0.5R
+            {"id": "a3", "type": "partial_fill", "symbol": "SPY", "side": "buy", "qty": "60", "price": "600.00",
+             "transaction_time": "2026-11-11T15:00:00Z", "order_id": "p2"},
+            {"id": "a4", "type": "fill", "symbol": "SPY", "side": "buy", "qty": "40", "price": "600.00",
+             "transaction_time": "2026-11-11T15:00:01Z", "order_id": "p2"},
+            {"id": "a5", "type": "fill", "symbol": "SPY", "side": "sell", "qty": "100", "price": "599.50",
+             "transaction_time": "2026-11-11T20:50:02Z", "order_id": "close"},
+            # a manual QQQ trade: left out
+            {"id": "a6", "type": "fill", "symbol": "QQQ", "side": "buy", "qty": "1", "price": "670",
+             "transaction_time": "2026-11-12T15:00:00Z", "order_id": "m1"},
+            {"id": "a7", "type": "fill", "symbol": "QQQ", "side": "sell", "qty": "1", "price": "671",
+             "transaction_time": "2026-11-12T15:10:00Z", "order_id": "m2"},
+        ]
+        orders = [{"id": "p1", "client_order_id": "pbb-DIA-1", "submitted_at": "2026-11-10T15:28:04Z",
+                   "legs": [{"type": "limit", "limit_price": "519"}, {"type": "stop", "stop_price": "522.00"}]},
+                  {"id": "p2", "client_order_id": "pbb-SPY-2", "submitted_at": "2026-11-11T15:00:00Z",
+                   "legs": [{"type": "stop", "stop_price": "599.00"}]},
+                  {"id": "m1", "client_order_id": "web-1", "submitted_at": "2026-11-12T15:00:00Z", "legs": None}]
+        calls = []
+
+        def api(method, url, headers, body):
+            self.assertEqual(method, "GET")                  # read-only
+            self.assertTrue(url.startswith(PAPER_URL))
+            calls.append(url)
+            if "/account/activities/FILL" in url:
+                return fills
+            if "/orders?status=closed" in url:
+                return orders
+            raise AssertionError(url)
+
+        keys = {"APCA_API_KEY_ID": "test-id-not-real", "APCA_API_SECRET_KEY": "test-secret-not-real"}
+        df, manual = load_alpaca_trades(http=api, env=keys)
+        self.assertEqual(manual, 1)
+        self.assertEqual(list(df["symbol"]), ["DIA", "SPY"])
+        self.assertEqual(list(df["net_pnl_est"]), [200.0, -50.0])
+        self.assertEqual(list(df["r_multiple"]), [2.0, -0.5])
+        self.assertEqual(list(df["direction"]), ["BEARISH", "BULLISH"])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(main([], http=api, env=keys), 0)
+        self.assertIn("Trades        2", buf.getvalue())
+        self.assertIn("1 trade(s) placed by hand", buf.getvalue())
 
     def test_missing_log_is_a_clear_error(self):
         from fbt.stats import main

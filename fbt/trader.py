@@ -116,6 +116,16 @@ class AlpacaPaperBroker:
     def order(self, order_id: str) -> dict:
         return self._call("GET", f"/orders/{order_id}?nested=true")
 
+    def fills(self, page_token: Optional[str] = None) -> List[dict]:
+        """One page (oldest first) of the account's fill history."""
+        q = "/account/activities/FILL?direction=asc&page_size=100"
+        return self._call("GET", q + (f"&page_token={page_token}" if page_token else "")) or []
+
+    def closed_orders(self, after: Optional[str] = None) -> List[dict]:
+        """Up to 500 closed orders (oldest first, with bracket legs) submitted after `after`."""
+        q = "/orders?status=closed&nested=true&limit=500&direction=asc"
+        return self._call("GET", q + (f"&after={after}" if after else "")) or []
+
     # --- writes (risk-approved only)
     def submit_bracket(self, approval: Approval, symbol: str) -> dict:
         self.risk.consume(approval)  # raises RiskViolation if not approved or reused

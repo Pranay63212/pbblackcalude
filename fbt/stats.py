@@ -1,7 +1,12 @@
-"""Summary of the paper trades the auto trader logged (results/paper_trades.csv).
+"""Summary of the scanner's paper trades.
 
-  py -m fbt.stats                      # default log
+  py -m fbt.stats                      # from your Alpaca paper account (needs the APCA_* keys)
+  py -m fbt.stats --source file        # from results/paper_trades.csv on this computer
   py -m fbt.stats --file other.csv
+
+From Alpaca, trades are rebuilt from the account's actual fills, so the history is the same
+on every computer. Only trades the scanner opened (client order id "pbb-...") are counted;
+trades placed by hand are listed separately and left out of the statistics.
 
 It reports what happened and how sure we can be. It never claims an edge unless the
 95% confidence interval of the average R is entirely above zero, and even then only
@@ -23,6 +28,90 @@ NEEDED = ("symbol", "net_pnl_est", "r_multiple", "exit_time_ct")
 
 class StatsError(RuntimeError):
     pass
+
+
+# ---------------------------------------------------------------------------
+# Rebuild round-trip trades from Alpaca fills
+# ---------------------------------------------------------------------------
+def _all_fills(broker) -> list:
+    out, token = [], None
+    for _ in range(1000):  # 100 per page; plenty for a paper account
+        page = broker.fills(token)
+        if not page:
+            break
+        out += [f for f in page if f.get("type", "fill") in ("fill", "partial_fill")]
+        if len(page) < 100:
+            break
+        token = page[-1]["id"]
+    return out
+
+
+def _scanner_orders(broker) -> dict:
+    """order id -> stop price, for the scanner's own bracket entries."""
+    stops, after = {}, None
+    for _ in range(200):
+        page = broker.closed_orders(after)
+        if not page:
+            break
+        for o in page:
+            if str(o.get("client_order_id", "")).startswith("pbb-"):
+                stop = next((float(leg["stop_price"]) for leg in o.get("legs") or []
+                             if leg.get("stop_price") not in (None, "")), None)
+                stops[o["id"]] = stop
+        if len(page) < 500:
+            break
+        after = page[-1]["submitted_at"]
+    return stops
+
+
+def trades_from_fills(fills: list, stops: dict) -> tuple:
+    """-> (scanner trades DataFrame in the log's columns, number of manual trades skipped)."""
+    open_by_sym, rows, manual = {}, [], 0
+    for f in sorted(fills, key=lambda x: x["transaction_time"]):
+        sym, qty, px = f["symbol"], float(f["qty"]), float(f["price"])
+        signed = qty if f["side"] == "buy" else -qty
+        t = open_by_sym.get(sym)
+        if t is None:
+            t = open_by_sym[sym] = {"pos": 0.0, "cash": 0.0, "order": f.get("order_id"), "start": f["transaction_time"],
+                                    "dir": "BULLISH" if signed > 0 else "BEARISH", "in_q": 0.0, "in_c": 0.0,
+                                    "out_q": 0.0, "out_c": 0.0}
+        opening = (t["pos"] >= 0) == (signed > 0) or t["pos"] == 0
+        if opening:
+            t["in_q"] += qty
+            t["in_c"] += qty * px
+        else:
+            t["out_q"] += qty
+            t["out_c"] += qty * px
+        t["pos"] += signed
+        t["cash"] -= signed * px
+        if abs(t["pos"]) < 1e-9:
+            del open_by_sym[sym]
+            if t["order"] not in stops:
+                manual += 1
+                continue
+            entry = t["in_c"] / t["in_q"]
+            stop = stops[t["order"]]
+            risk = abs(entry - stop) * t["in_q"] if stop else float("nan")
+            rows.append({"signal_time_ct": t["start"], "exit_time_ct": f["transaction_time"], "symbol": sym,
+                         "direction": t["dir"], "qty": t["in_q"], "entry": round(entry, 4), "stop": stop,
+                         "exit": round(t["out_c"] / t["out_q"], 4), "net_pnl_est": round(t["cash"], 2),
+                         "r_multiple": round(t["cash"] / risk, 3) if risk and risk == risk else float("nan")})
+    cols = ["signal_time_ct", "exit_time_ct", "symbol", "direction", "qty", "entry", "stop", "exit",
+            "net_pnl_est", "r_multiple"]
+    df = pd.DataFrame(rows, columns=cols)
+    if len(df):
+        df["exit_time_ct"] = pd.to_datetime(df["exit_time_ct"], utc=True, errors="coerce")
+        df = df.dropna(subset=["net_pnl_est", "r_multiple"]).sort_values("exit_time_ct").reset_index(drop=True)
+    return df, manual
+
+
+def load_alpaca_trades(http=None, env=None) -> tuple:
+    from .trader import AlpacaPaperBroker, TradingError
+    try:
+        broker = AlpacaPaperBroker(None, http=http, env=env)  # read-only use: no orders are sent
+        return trades_from_fills(_all_fills(broker), _scanner_orders(broker))
+    except TradingError as exc:
+        raise StatsError(str(exc)) from None
 
 
 def load_trades(path: str) -> pd.DataFrame:
@@ -108,17 +197,30 @@ def report(df: pd.DataFrame) -> str:
     return "\n".join(lines)
 
 
-def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="Summarize logged paper trades")
-    ap.add_argument("--file", default=DEFAULT_LOG)
+def main(argv=None, http=None, env=None) -> int:
+    ap = argparse.ArgumentParser(description="Summarize the scanner's paper trades")
+    ap.add_argument("--source", choices=("auto", "alpaca", "file"), default="auto",
+                    help="auto = Alpaca if your keys are set, otherwise the local trade log")
+    ap.add_argument("--file", default=None, help=f"trade log CSV (default {DEFAULT_LOG}); implies --source file")
     args = ap.parse_args(argv)
+    env = os.environ if env is None else env
+    source = "file" if args.file else args.source
+    if source == "auto":
+        source = "alpaca" if env.get("APCA_API_KEY_ID") and env.get("APCA_API_SECRET_KEY") else "file"
+    manual = 0
     try:
-        df = load_trades(args.file)
+        if source == "alpaca":
+            print("Reading your trade history from the Alpaca PAPER account...")
+            df, manual = load_alpaca_trades(http, env)
+        else:
+            df = load_trades(args.file or DEFAULT_LOG)
     except StatsError as exc:
         print(f"STATS: {exc}", file=sys.stderr)
         return 2
+    if manual:
+        print(f"({manual} trade(s) placed by hand were left out.)")
     if df.empty:
-        print("No closed paper trades logged yet.")
+        print("No closed scanner trades yet.")
         return 0
     print(report(df))
     return 0

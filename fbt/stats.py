@@ -197,11 +197,89 @@ def report(df: pd.DataFrame) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Prop-firm evaluation check (default: Lucid 25K Pro eval, as shown on their site)
+# ---------------------------------------------------------------------------
+PROP_RULES = {
+    "lucid25k": {"name": "Lucid 25K Pro eval", "target": 1250.0, "max_loss": 1000.0, "daily_loss": 600.0},
+}
+
+
+def _daily_pnls(df: pd.DataFrame, daily_loss: float) -> list:
+    """Each day's trades in order; trading stops for the day once the daily loss limit is hit."""
+    days = []
+    local = df["exit_time_ct"].dt.tz_convert("America/Chicago")
+    for _, g in df.groupby(local.dt.date, sort=True):
+        days.append(list(g["net_pnl_est"].astype(float)))
+    return days
+
+
+def run_eval(days: list, target: float, max_loss: float, daily_loss: float) -> dict:
+    """Walk trades day by day. EOD trailing drawdown: the floor is (highest end-of-day balance - max_loss),
+    checked after every trade. Passes when profit reaches the target."""
+    bal, peak_eod = 0.0, 0.0
+    for i, trades in enumerate(days, 1):
+        day = 0.0
+        for pnl in trades:
+            if day <= -daily_loss:
+                break                      # daily loss limit: no more trades today
+            bal += pnl
+            day += pnl
+            if bal <= peak_eod - max_loss:
+                return {"result": "FAIL", "day": i, "balance": bal}
+            if bal >= target:
+                return {"result": "PASS", "day": i, "balance": bal}
+        peak_eod = max(peak_eod, bal)
+    return {"result": "IN PROGRESS", "day": len(days), "balance": bal, "floor": peak_eod - max_loss}
+
+
+def simulate_evals(days: list, target: float, max_loss: float, daily_loss: float,
+                   n: int = 5000, max_days: int = 120, seed: int = 11) -> dict:
+    """Re-run the eval many times on trading days drawn at random from your own history."""
+    rng = np.random.default_rng(seed)
+    passed = failed = 0
+    pass_days = []
+    for _ in range(n):
+        order = [days[k] for k in rng.integers(0, len(days), size=max_days)]
+        r = run_eval(order, target, max_loss, daily_loss)
+        if r["result"] == "PASS":
+            passed += 1
+            pass_days.append(r["day"])
+        elif r["result"] == "FAIL":
+            failed += 1
+    return {"pass": passed / n * 100, "fail": failed / n * 100,
+            "median_days": float(np.median(pass_days)) if pass_days else float("nan")}
+
+
+def prop_report(df: pd.DataFrame, rules: dict) -> str:
+    days = _daily_pnls(df, rules["daily_loss"])
+    real = run_eval(days, rules["target"], rules["max_loss"], rules["daily_loss"])
+    lines = [f"{rules['name'].upper()} CHECK  (target +${rules['target']:,.0f}, max loss ${rules['max_loss']:,.0f} "
+             f"EOD trailing, daily loss limit ${rules['daily_loss']:,.0f})"]
+    if real["result"] == "IN PROGRESS":
+        lines.append(f"  Your trades so far: IN PROGRESS, ${real['balance']:+,.2f}; you would fail below "
+                     f"${real['floor']:+,.2f} and pass at ${rules['target']:+,.0f}")
+    else:
+        lines.append(f"  Your trades in order: {real['result']} on trading day {real['day']} "
+                     f"(${real['balance']:+,.2f})")
+    if len(days) >= 5:
+        sim = simulate_evals(days, rules["target"], rules["max_loss"], rules["daily_loss"])
+        md = "n/a" if sim["median_days"] != sim["median_days"] else f"{sim['median_days']:.0f}"
+        lines.append(f"  Replaying your {len(days)} trading days in random order 5,000 times: pass {sim['pass']:.0f}%, "
+                     f"fail {sim['fail']:.0f}% (median {md} trading days to pass)")
+        lines.append("  This assumes the future looks like your past days. With few days it is a rough guide only.")
+    else:
+        lines.append("  Need at least 5 trading days of results for a pass-rate estimate.")
+    return "\n".join(lines)
+
+
 def main(argv=None, http=None, env=None) -> int:
     ap = argparse.ArgumentParser(description="Summarize the scanner's paper trades")
     ap.add_argument("--source", choices=("auto", "alpaca", "file"), default="auto",
                     help="auto = Alpaca if your keys are set, otherwise the local trade log")
     ap.add_argument("--file", default=None, help=f"trade log CSV (default {DEFAULT_LOG}); implies --source file")
+    ap.add_argument("--prop", choices=sorted(PROP_RULES) + ["none"], default="lucid25k",
+                    help="also check the trades against a prop-firm evaluation's rules")
     args = ap.parse_args(argv)
     env = os.environ if env is None else env
     source = "file" if args.file else args.source
@@ -223,6 +301,9 @@ def main(argv=None, http=None, env=None) -> int:
         print("No closed scanner trades yet.")
         return 0
     print(report(df))
+    if args.prop != "none":
+        print()
+        print(prop_report(df, PROP_RULES[args.prop]))
     return 0
 
 

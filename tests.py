@@ -1944,6 +1944,27 @@ class TestPaperStats(unittest.TestCase):
         self.assertIn("Trades        2", buf.getvalue())
         self.assertIn("1 trade(s) placed by hand", buf.getvalue())
 
+    def test_prop_eval_rules(self):
+        from fbt.stats import run_eval
+        R = dict(target=1250.0, max_loss=1000.0, daily_loss=600.0)
+        self.assertEqual(run_eval([[250] * 3, [250, 250]], **R)["result"], "PASS")
+        # EOD trailing: up 800 at end of day 1, floor becomes -200; a 1,100 drop fails
+        out = run_eval([[400, 400], [-500, -600]], **R)
+        self.assertEqual((out["result"], out["day"]), ("FAIL", 2))
+        # the same drop inside day 1 (peak not yet locked in at EOD) does not fail: floor still -1000
+        self.assertEqual(run_eval([[400, 400, -500, -600]], **R)["result"], "IN PROGRESS")
+        # daily loss limit stops the day: the trade after -600 is skipped
+        out = run_eval([[-300, -300, -300]], **R)
+        self.assertEqual((out["result"], out["balance"]), ("IN PROGRESS", -600))
+
+    def test_prop_report_runs(self):
+        from fbt.stats import load_trades, prop_report, PROP_RULES
+        with tempfile.TemporaryDirectory() as d:
+            text = prop_report(load_trades(self._log(d, [("DIA", 250, 2.0), ("QQQ", -125, -1.0)] * 6)),
+                               PROP_RULES["lucid25k"])
+        self.assertIn("LUCID 25K PRO EVAL CHECK", text)
+        self.assertIn("pass", text)
+
     def test_missing_log_is_a_clear_error(self):
         from fbt.stats import main
         with tempfile.TemporaryDirectory() as d:

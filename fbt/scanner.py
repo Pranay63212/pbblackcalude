@@ -113,7 +113,7 @@ def sizing_lines(signal, symbol: str, config: dict) -> List[str]:
     return lines
 
 
-def futures_lines(signal, symbol: str, risk_dollars: float = 250.0) -> List[str]:
+def futures_lines(signal, symbol: str, risk_dollars: float = 125.0) -> List[str]:
     """For ETF signals: the same stop/target distances in futures points, for placing the trade by hand."""
     if symbol not in ETF_TO_FUTURES:
         return []
@@ -156,7 +156,7 @@ def format_signal(symbol: str, d: Decision, config: dict) -> str:
     if s.break_even_reference is not None:
         lines.append(f"Break-even reference {_px(s.break_even_reference, tick)} (configurable rule)")
     lines += sizing_lines(s, symbol, config)
-    lines += futures_lines(s, symbol)
+    lines += futures_lines(s, symbol, config.get("scanner", {}).get("futures_risk_dollars", 125.0))
     lim = config["execution"]["daily_limits"]
     lines.append(f"Your daily limits: max {lim['max_trades']} trades; stop after a win; after a loss only a new A+ setup.")
     return "\n".join(lines)
@@ -555,6 +555,8 @@ def main(argv=None) -> int:
     lv.add_argument("--feed", choices=["alpaca", "ibkr", "csv"], required=True)
     lv.add_argument("--symbols", nargs="+", default=None,
                     help="default: SPY QQQ DIA GLD for alpaca, ES NQ YM GC otherwise")
+    lv.add_argument("--futures-risk", type=float, default=None,
+                    help="dollars to risk per trade in the alert's futures line (default 125, for a 25K prop eval)")
     lv.add_argument("--stale-minutes", type=float, default=None,
                     help="minutes without a new bar before a symbol is flagged (default 5 alpaca, 3 otherwise)")
     lv.add_argument("--folder", default="data/live", help="csv feed: folder with <SYMBOL>.csv files")
@@ -617,6 +619,8 @@ def main(argv=None) -> int:
     roots = [get_instrument(s).symbol for s in symbols]
     if args.premarket_time:
         cfg["scanner"]["premarket_time"] = args.premarket_time
+    if getattr(args, "futures_risk", None):
+        cfg["scanner"]["futures_risk_dollars"] = float(args.futures_risk)
     if args.pair_filter:
         if not any(SMT_PAIRS.get(r) in roots for r in roots):
             print("ERROR: --pair-filter needs both markets of a pair in --symbols (SPY+QQQ or ES+NQ).",

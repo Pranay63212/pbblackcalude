@@ -1850,13 +1850,14 @@ class TestFuturesTranslation(unittest.TestCase):
     def test_dia_short_converts_distances_to_ym_points(self):
         from fbt.scanner import futures_lines
         sig = make_signal(BEARISH, 520.96, 521.62, 519.64)
-        text = "\n".join(futures_lines(sig, "DIA"))
+        text = "\n".join(futures_lines(sig, "DIA", 250.0))
         self.assertIn("SELL YM/MYM", text)
         self.assertIn("stop 66 pts above", text)
         self.assertIn("target 132 pts below", text)
         self.assertIn("MYM $33.00", text)
         self.assertIn("7 MYM", text)          # 7 x $33 = $231 <= $250
         self.assertEqual(futures_lines(sig, "ES"), [])   # futures signals need no translation
+        self.assertIn("3 MYM = about $125 risk", "\n".join(futures_lines(sig, "DIA")))  # 25K eval default
 
     def test_long_signal_sides(self):
         from fbt.scanner import futures_lines

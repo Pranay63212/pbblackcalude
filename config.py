@@ -124,6 +124,9 @@ SCANNER_CONFIG = {
     # Pre-session mark-out time (CT): bias, draw on liquidity, key levels, previous day /
     # overnight / previous week highs and lows, and today's high-impact news.
     "premarket_time": "08:00",
+    # Dollar risk used for the futures line in each alert (how many micros to trade by hand).
+    # 125 = 0.5% of a 25K prop evaluation (e.g. Lucid 25K: $1,000 max loss = 8 such losses).
+    "futures_risk_dollars": 125.0,
 }
 
 BACKTEST_CONFIG = {
